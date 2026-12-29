@@ -69,9 +69,11 @@ project.el. Sessions that belong to no project land in the `Free` group.
 | `M-n`   | Start a session on a file, picking the agent    |
 | `t`     | Start a throwaway session in a scratch directory |
 | `M-t`   | Start a throwaway session on a file             |
+| `s`     | Keep the throwaway session at point             |
 | `r`     | Rename the session at point                     |
 | `d`     | Mark the session for deletion                   |
 | `u`     | Remove the mark                                 |
+| `U`     | Remove every mark                               |
 | `x`     | Delete every marked session, after confirmation |
 | `D`     | Delete the session at point, after confirmation |
 | `a`     | Archive the session, or bring it back from the archive |
@@ -86,7 +88,7 @@ project.el. Sessions that belong to no project land in the `Free` group.
 The columns are Status, Name, Agent, Model, Created and Updated. For a live
 session the model comes from agent-shell; for a closed one it comes from the
 session transcript. Status is one of `ready`, `busy`, `blocked`, `starting`,
-`closed` or `missing`. A `missing` session has a map entry but no file on
+`temp`, `closed` or `missing`. A `missing` session has a map entry but no file on
 disk, so `RET` refuses to open it.
 
 Names you give sessions are stored in
@@ -98,14 +100,19 @@ name is lost.
 Deleting a session moves its transcript to the trash first, then removes its
 entry from the pi session map. Mark rows with `d` and run them with `x`, or
 delete the row at point with `D`. Either way you confirm once, on a prompt that
-names what is about to go. A marked row turns red, as dired paints its own, and
-marks survive a refresh but are dropped when you switch views.
+names what is about to go. A marked session has its name turned red, as dired flags its own, while the
+rest of the row keeps its colours. Marks survive a refresh and are dropped when
+you switch views; `u` clears one and `U` clears them all.
 
 ## Throwaway sessions
 
 `t` opens a session in agent-shell's temporary directory, and `M-t` opens one
-on a file, in that file's project. Both delete themselves when their buffer is
-killed: transcript, map entry and name all go. An Emacs that dies without
+on a file, in that file's project. While they are alive their status reads `temp`, in a colour of its own, so a
+throwaway session is never mistaken for one you meant to keep. Both delete
+themselves when their buffer is killed: transcript, map entry and name all go.
+Changed your mind? `s` keeps the session at point: it stops being throwaway,
+its status goes back to `ready`, and closing the buffer leaves it behind like
+any other. An Emacs that dies without
 killing the buffer never reaches that point, so the session stays behind and
 can be removed with `d` and `x` like any other.
 

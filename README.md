@@ -21,19 +21,50 @@ path while the agent is still working.
 
 ### Nix
 
-The flake exports an overlay:
+The flake exports an extension of the **Emacs package set**, not of nixpkgs.
+The package is built with `trivialBuild` and needs `agent-shell` and
+`transient`, which live in `emacsPackages` and have no top-level counterpart,
+so applying it to `nixpkgs.overlays` fails with
+
+```
+callPackageWith: Function called without required argument "agent-shell"
+```
+
+Apply it where that scope is. With `emacsWithPackagesFromUsePackage`:
 
 ```nix
 {
-  inputs.agent-session-manager.url = "path:/path/to/agent-session-manager";
+  inputs.agent-session-manager.url = "github:carloaromando/agent-session-manager";
 
-  outputs = { nixpkgs, agent-session-manager, ... }: {
-    nixpkgs.overlays = [ agent-session-manager.overlays.default ];
+  # ... in the module that builds Emacs:
+  programs.emacs.package = pkgs.emacsWithPackagesFromUsePackage {
+    config = ./emacs.el;
+    package = pkgs.emacs29-macport;
+    alwaysEnsure = true;
+    override = inputs.agent-session-manager.overlays.emacsPackages;
   };
 }
 ```
 
-This makes `pkgs.agent-session-manager` available.
+Composing it with extensions of your own:
+
+```nix
+override = lib.composeManyExtensions [
+  inputs.agent-session-manager.overlays.emacsPackages
+  (final: prev: { my-other-package = ...; })
+];
+```
+
+Or against a package set you build yourself:
+
+```nix
+(pkgs.emacsPackagesFor pkgs.emacs29-macport).overrideScope
+  inputs.agent-session-manager.overlays.emacsPackages
+```
+
+The package lives in that scope, which is what `alwaysEnsure` searches when it
+reads `(use-package agent-session-manager ...)`. It is not added to `pkgs` or
+to `pkgs.emacsPackages`.
 
 ### Manually
 

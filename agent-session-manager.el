@@ -182,6 +182,7 @@ Carries no badge: that belongs to the status cell alone.")
                (cons :cwd (alist-get 'cwd session))
                (cons :file file)
                (cons :created (agent-session-manager--pi-created file))
+               (cons :model (agent-session-manager--pi-model file))
                (cons :updated (agent-session-manager--parse-time
                                (alist-get 'updatedAt session))))))
      entries)))
@@ -259,6 +260,10 @@ dropped because a byte cut lands mid-line.  Returns an alist of :created,
 (defun agent-session-manager--pi-created (file)
   "Return the time FILE's session was created, or nil."
   (alist-get :created (agent-session-manager--pi-scan file)))
+
+(defun agent-session-manager--pi-model (file)
+  "Return the model FILE's session was opened with, or nil."
+  (alist-get :model (agent-session-manager--pi-scan file)))
 
 (defun agent-session-manager--pi-default-name (session)
   "Return the first thing the user said in SESSION, or nil."

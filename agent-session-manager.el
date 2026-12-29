@@ -106,6 +106,10 @@ follow out of line."
   '((t :inherit (shadow agent-session-manager-status) :slant italic))
   "Face for shells that have no session id yet.")
 
+(defface agent-session-manager-temp
+  '((t :inherit (font-lock-keyword-face agent-session-manager-status)))
+  "Face for a throwaway session, which dies with its buffer.")
+
 (defface agent-session-manager-closed
   '((t :inherit (shadow agent-session-manager-status)))
   "Face for sessions with no live buffer.")
@@ -116,7 +120,7 @@ follow out of line."
 
 (defface agent-session-manager-flagged
   '((t :inherit dired-flagged))
-  "Face for a row marked for deletion, as dired paints its own.")
+  "Face for the name of a row marked for deletion, as dired flags its own.")
 
 (defface agent-session-manager-missing-name
   '((t :inherit shadow :strike-through t))
@@ -467,7 +471,10 @@ so its dates show while you work, not only once it is closed."
 
 (defun agent-session-manager--status (session)
   "Return the status to show for SESSION."
-  (or (alist-get :status session)
+  (or (when (gethash (alist-get :buffer session)
+                     agent-session-manager--ephemeral)
+        'temp)
+      (alist-get :status session)
       (if (and (alist-get :file session)
                (not (file-exists-p (alist-get :file session))))
           'missing
@@ -532,6 +539,7 @@ view shows."
     ('busy 'agent-session-manager-busy)
     ('blocked 'agent-session-manager-blocked)
     ('starting 'agent-session-manager-starting)
+    ('temp 'agent-session-manager-temp)
     ('closed 'agent-session-manager-closed)
     ('missing 'agent-session-manager-missing)))
 
@@ -546,9 +554,13 @@ view shows."
     (vector
      (propertize (symbol-name status)
                  'face (agent-session-manager--status-face status))
-     (if (eq status 'missing)
-         (propertize name 'face 'agent-session-manager-missing-name)
-       name)
+     (cond
+      ;; Marked wins over missing: a row about to go should say so first.
+      ((member (alist-get :id session) agent-session-manager--marked)
+       (propertize name 'face 'agent-session-manager-flagged))
+      ((eq status 'missing)
+       (propertize name 'face 'agent-session-manager-missing-name))
+      (t name))
      (format "%s" (or (alist-get :agent session) "-"))
      (format "%s" (or (alist-get :model session) "-"))
      (agent-session-manager--format-time (alist-get :created session))
@@ -631,7 +643,9 @@ heading but the first gets a blank line above it."
                       entries))))
 
 (defun agent-session-manager--apply-marks ()
-  "Flag every marked row, the way dired paints its own."
+  "Put the delete marker beside every marked row.
+The red on the name is decided in `agent-session-manager--columns', so the
+rest of the row keeps its own colours."
   ;; The list is read-only, and we write into it outside the print machinery
   ;; that lifts that for itself.
   (let ((inhibit-read-only t))
@@ -642,15 +656,20 @@ heading but the first gets a blank line above it."
           (when (and id
                      (not (agent-session-manager--group-p id))
                      (member (alist-get :id id) agent-session-manager--marked))
-            (tabulated-list-put-tag "D")
-            (add-face-text-property (line-beginning-position)
-                                    (line-end-position)
-                                    'agent-session-manager-flagged)))
+            (tabulated-list-put-tag "D")))
         (forward-line 1)))))
 
 (defun agent-session-manager--redraw ()
-  "Re-print the rows already computed, then paint the marks.
-Cheaper than a refresh, which goes back to disk."
+  "Re-colour and re-print the rows already read, then mark them.
+Cheaper than a refresh, which goes back to disk; the session data is
+unchanged, only the marks that decide how a name is painted."
+  (setq tabulated-list-entries
+        (mapcar (lambda (entry)
+                  (let ((id (car entry)))
+                    (if (agent-session-manager--group-p id)
+                        entry
+                      (list id (agent-session-manager--columns id)))))
+                tabulated-list-entries))
   (tabulated-list-print t t)
   (agent-session-manager--apply-marks))
 
@@ -937,6 +956,14 @@ left behind."
     (agent-session-manager--redraw)
     (forward-line 1)))
 
+(defun agent-session-manager-unmark-all ()
+  "Remove every mark in this buffer."
+  (interactive)
+  (if (null agent-session-manager--marked)
+      (message "Nothing marked")
+    (setq agent-session-manager--marked nil)
+    (agent-session-manager--redraw)))
+
 (defun agent-session-manager--marked-sessions ()
   "Return the sessions currently marked for deletion."
   (let (sessions)
@@ -992,6 +1019,21 @@ left behind."
    (list (agent-session-manager--session-at-point))))
 
 
+(defun agent-session-manager-keep ()
+  "Keep the throwaway session on this line, so it outlives its buffer."
+  (interactive)
+  (let* ((session (agent-session-manager--session-at-point))
+         (buffer (alist-get :buffer session)))
+    (unless (and (buffer-live-p buffer)
+                 (gethash buffer agent-session-manager--ephemeral))
+      (user-error "Not a throwaway session"))
+    (remhash buffer agent-session-manager--ephemeral)
+    (with-current-buffer buffer
+      (remove-hook 'kill-buffer-hook
+                   #'agent-session-manager--delete-ephemeral t))
+    (message "Keeping %s" (alist-get :name session))
+    (agent-session-manager-refresh)))
+
 ;;;; The archive
 
 (defun agent-session-manager-archive ()
@@ -1041,10 +1083,12 @@ left behind."
     ("n" "on a file" agent-session-manager-new)
     ("M-n" "on a file, pick agent" agent-session-manager-new-with-agent)
     ("t" "throwaway" agent-session-manager-new-temp)
-    ("M-t" "throwaway on a file" agent-session-manager-new-temp-on-file)]]
+    ("M-t" "throwaway on a file" agent-session-manager-new-temp-on-file)
+    ("s" "keep this throwaway" agent-session-manager-keep)]]
   [["Delete"
     ("d" "mark" agent-session-manager-mark-delete)
     ("u" "unmark" agent-session-manager-unmark)
+    ("U" "unmark all" agent-session-manager-unmark-all)
     ("x" "delete marked" agent-session-manager-execute)
     ("D" "delete this one" agent-session-manager-delete)]
    ["Archive"
@@ -1065,11 +1109,13 @@ left behind."
   "TAB" #'agent-session-manager-toggle-group
   "n" #'agent-session-manager-new
   "M-n" #'agent-session-manager-new-with-agent
+  "s" #'agent-session-manager-keep
   "t" #'agent-session-manager-new-temp
   "M-t" #'agent-session-manager-new-temp-on-file
   "r" #'agent-session-manager-rename
   "d" #'agent-session-manager-mark-delete
   "u" #'agent-session-manager-unmark
+  "U" #'agent-session-manager-unmark-all
   "x" #'agent-session-manager-execute
   "D" #'agent-session-manager-delete
   "a" #'agent-session-manager-archive

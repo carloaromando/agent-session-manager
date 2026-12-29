@@ -1,4 +1,4 @@
-{ lib, trivialBuild, agent-shell }:
+{ lib, trivialBuild, agent-shell, transient }:
 
 trivialBuild {
   pname = "agent-session-manager";
@@ -6,7 +6,7 @@ trivialBuild {
 
   src = ./agent-session-manager.el;
 
-  packageRequires = [ agent-shell ];
+  packageRequires = [ agent-shell transient ];
 
   meta = {
     description = "ibuffer-style list of agent-shell sessions, grouped by project";

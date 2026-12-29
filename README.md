@@ -13,6 +13,7 @@ path while the agent is still working.
 
 - Emacs 29.1 or newer
 - `agent-shell` 0.60.0 or newer
+- `transient` 0.4.0 or newer, for the `h` menu
 - For the `pi` backend: the pi-acp adapter, with its session map at
   `~/.pi/pi-acp/session-map.json`
 
@@ -66,18 +67,27 @@ project.el. Sessions that belong to no project land in the `Free` group.
 | `TAB`   | Fold or unfold the project heading at point     |
 | `n`     | Start a session on a file with your preferred agent |
 | `M-n`   | Start a session on a file, picking the agent    |
+| `t`     | Start a throwaway session in a scratch directory |
+| `M-t`   | Start a throwaway session on a file             |
 | `r`     | Rename the session at point                     |
 | `d`     | Mark the session for deletion                   |
 | `u`     | Remove the mark                                 |
 | `x`     | Delete every marked session, after confirmation |
+| `D`     | Delete the session at point, after confirmation |
+| `a`     | Archive the session, or bring it back from the archive |
+| `A`     | Show the archived sessions                      |
+| `R`     | Show the sessions that are not archived         |
 | `k`     | Kill the buffer without touching disk           |
 | `w`     | Copy the ACP session id                         |
 | `g`     | Refresh the list                                |
+| `h`, `?`| Show every command in a transient menu          |
 | `q`     | Close the list                                  |
 
-The columns are Status, Name, Agent, Created and Updated. Status is one of
-`ready`, `busy`, `blocked`, `starting`, `closed` or `missing`. A `missing`
-session has a map entry but no file on disk, so `RET` refuses to open it.
+The columns are Status, Name, Agent, Model, Created and Updated. For a live
+session the model comes from agent-shell; for a closed one it comes from the
+session transcript. Status is one of `ready`, `busy`, `blocked`, `starting`,
+`closed` or `missing`. A `missing` session has a map entry but no file on
+disk, so `RET` refuses to open it.
 
 Names you give sessions are stored in
 `agent-session-manager-names-file`. Nothing is ever written into the
@@ -86,14 +96,33 @@ memory and saved once the id appears; if the buffer is closed before that, the
 name is lost.
 
 Deleting a session moves its transcript to the trash first, then removes its
-entry from the pi session map. Deleting is a two-step operation: mark with `d`,
-then confirm with `x`.
+entry from the pi session map. Mark rows with `d` and run them with `x`, or
+delete the row at point with `D`. Either way you confirm once, on a prompt that
+names what is about to go. A marked row turns red, as dired paints its own, and
+marks survive a refresh but are dropped when you switch views.
+
+## Throwaway sessions
+
+`t` opens a session in agent-shell's temporary directory, and `M-t` opens one
+on a file, in that file's project. Both delete themselves when their buffer is
+killed: transcript, map entry and name all go. An Emacs that dies without
+killing the buffer never reaches that point, so the session stays behind and
+can be removed with `d` and `x` like any other.
+
+## The archive
+
+`a` archives the session at point, which hides it from the normal list without
+touching anything on disk: only its id is written to
+`agent-session-manager-archive-file`. `A` shows the archive in the same buffer,
+where `a` brings a session back, and `R` returns to the recent ones. A session
+that still has a live buffer cannot be archived; close it with `k` first.
 
 ## Customization
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `agent-session-manager-names-file` | `~/.emacs.d/agent-session-manager.eld` | Where session names are saved |
+| `agent-session-manager-archive-file` | `~/.emacs.d/agent-session-manager-archive.eld` | Which sessions are archived |
 | `agent-session-manager-pi-map-file` | `~/.pi/pi-acp/session-map.json` | Session map written by pi-acp |
 | `agent-session-manager-free-group-name` | `"Free"` | Heading for sessions with no project |
 | `agent-session-manager-name-max-width` | `48` | Width at which derived names are truncated |
@@ -108,6 +137,10 @@ instead of showing wrong data.
 Closed sessions are only available for backends that register themselves.
 Only the `pi` backend is included at the moment; other agents still appear
 while their shell buffer is live.
+
+Every command that starts a shell pins `agent-shell-session-strategy` to `new`
+for the call, so the agent does not ask which of its existing sessions to open:
+you already said new by pressing the key.
 
 Columns are not sortable. Sorting would scatter the project headings, which
 are entries like any other.

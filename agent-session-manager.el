@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Carlo Aromando
 ;; SPDX-License-Identifier: BSD-3-Clause
 ;; Author: Carlo Aromando
-;; Package-Requires: ((emacs "29.1") (agent-shell "0.60.0"))
+;; Package-Requires: ((emacs "29.1") (agent-shell "0.60.0") (transient "0.4.0"))
 
 ;;; Commentary:
 ;;
@@ -29,6 +29,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'transient)
 
 (declare-function projectile-project-root "projectile")
 (declare-function shell-maker-set-buffer-name "shell-maker")
@@ -43,6 +44,13 @@
 (defcustom agent-session-manager-names-file
   (locate-user-emacs-file "agent-session-manager.eld")
   "File holding the names given to sessions, keyed by ACP session id."
+  :type 'file
+  :group 'agent-session-manager)
+
+(defcustom agent-session-manager-archive-file
+  (locate-user-emacs-file "agent-session-manager-archive.eld")
+  "File holding the ids of archived sessions.
+Kept apart from the names file so neither has to know about the other."
   :type 'file
   :group 'agent-session-manager)
 
@@ -105,6 +113,10 @@ follow out of line."
 (defface agent-session-manager-missing
   '((t :inherit (shadow agent-session-manager-status) :strike-through t))
   "Face for the status of a session whose file is gone.")
+
+(defface agent-session-manager-flagged
+  '((t :inherit dired-flagged))
+  "Face for a row marked for deletion, as dired paints its own.")
 
 (defface agent-session-manager-missing-name
   '((t :inherit shadow :strike-through t))
@@ -174,13 +186,13 @@ Carries no badge: that belongs to the status cell alone.")
   "Scan results keyed by session file and its modification time.")
 
 (defun agent-session-manager--pi-scan-1 (file)
-  "Scan FILE for the facts we show: its creation time and its opening prompt.
+  "Scan FILE for the facts we show: its creation time, opening prompt and model.
 
 Only the first `agent-session-manager--scan-max-bytes' bytes are read,
-and the scan stops as soon as both facts are in hand, so a long transcript
-costs the same as a short one.  The last line of the prefix is dropped
-because a byte cut lands mid-line.  Returns an alist of :created and :name,
-either of which may be nil."
+and the scan stops as soon as all three facts are in hand, so a long
+transcript costs the same as a short one.  The last line of the prefix is
+dropped because a byte cut lands mid-line.  Returns an alist of :created,
+:name and :model, any of which may be nil."
   (with-temp-buffer
     (insert-file-contents file nil 0 agent-session-manager--scan-max-bytes)
     (goto-char (point-max))
@@ -189,16 +201,17 @@ either of which may be nil."
     (goto-char (point-min))
     (let ((created nil)
           (name nil)
+          (model nil)
           (lines 0))
       (while (and (not (eobp))
-                  (not (and created name))
+                  (not (and created name model))
                   (< lines agent-session-manager--scan-max-lines))
         (let ((line (buffer-substring-no-properties
                      (line-beginning-position) (line-end-position))))
           (unless (string-empty-p line)
-            ;; We are after two specific records.  A line we cannot read is
+            ;; We are after three specific records.  A line we cannot read is
             ;; skipped rather than fatal: the worst case is a session shown
-            ;; without its date or its derived name.
+            ;; without its date, its derived name or its model.
             (when-let* ((record (ignore-error json-error
                                   (json-parse-string line
                                                      :object-type 'alist
@@ -210,6 +223,8 @@ either of which may be nil."
                ((and (null created) (equal type "session"))
                 (setq created (agent-session-manager--parse-time
                                (alist-get 'timestamp record))))
+               ((and (null model) (equal type "model_change"))
+                (setq model (alist-get 'modelId record)))
                ((and (null name)
                      (equal type "message")
                      (equal (map-nested-elt record '(message role)) "user"))
@@ -217,11 +232,16 @@ either of which may be nil."
                             (seq-some (lambda (part)
                                         (and (equal (alist-get 'type part) "text")
                                              (alist-get 'text part)))
-                                      (map-nested-elt record '(message content))))))))))
+                                      (map-nested-elt record '(message content))))))
+               ((and (null model)
+                     (equal type "message")
+                     (equal (map-nested-elt record '(message role)) "assistant"))
+                (setq model (alist-get 'model (alist-get 'message record))))))))
         (setq lines (1+ lines))
         (forward-line 1))
       (list (cons :created created)
-            (cons :name name)))))
+            (cons :name name)
+            (cons :model model)))))
 
 (defun agent-session-manager--pi-scan (file)
   "Return the cached scan of FILE, or nil when it cannot be read."
@@ -309,6 +329,48 @@ either of which may be nil."
     (agent-session-manager--write-names names)))
 
 
+
+;;;; The archive, the view, the marks
+
+(defvar-local agent-session-manager--view 'recent
+  "Which half of the world this buffer shows: `recent' or `archived'.")
+
+(defvar-local agent-session-manager--marked nil
+  "Ids marked for deletion in this buffer.
+Kept by id rather than as text, so a refresh does not quietly drop them.")
+
+(defvar agent-session-manager--ephemeral (make-hash-table :test #'eq)
+  "Shell buffers whose session is deleted when they are killed.")
+
+(defun agent-session-manager--read-archive ()
+  "Return the ids of archived sessions."
+  (let ((file agent-session-manager-archive-file))
+    (when (file-exists-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (goto-char (point-min))
+        (condition-case err
+            (read (current-buffer))
+          (error
+           (error "Cannot read %s: %s" file (error-message-string err))))))))
+
+(defun agent-session-manager--write-archive (ids)
+  "Write IDS to `agent-session-manager-archive-file'."
+  (let ((file agent-session-manager-archive-file))
+    (make-directory (file-name-directory file) t)
+    (with-temp-file file
+      (insert ";; Archived sessions for agent-session-manager.  Edited by Emacs.\n")
+      (prin1 ids (current-buffer))
+      (insert "\n"))))
+
+(defun agent-session-manager--archive-id (id archive)
+  "Add ID to the archive when ARCHIVE is non-nil, drop it otherwise."
+  (let ((ids (agent-session-manager--read-archive)))
+    (agent-session-manager--write-archive
+     (if archive
+         (cons id (delete id ids))
+       (delete id ids)))))
+
 ;;;; Reading sessions
 
 (defun agent-session-manager--trim-name (text)
@@ -329,6 +391,11 @@ public accessor for the title.  It breaks loudly if upstream changes."
    (map-nested-elt (buffer-local-value 'agent-shell--state buffer)
                    '(:session :title))))
 
+(defun agent-session-manager--shell-model (buffer)
+  "Return the model agent-shell reports for BUFFER, or nil."
+  (when-let* ((state (buffer-local-value 'agent-shell--state buffer)))
+    (agent-shell-get-model-name state)))
+
 (defun agent-session-manager--project-root (directory)
   "Return the project root holding DIRECTORY, or nil when there is none."
   (when (and directory (file-directory-p directory))
@@ -346,15 +413,18 @@ public accessor for the title.  It breaks loudly if upstream changes."
   (mapcar
    (lambda (buffer)
      (let ((id (agent-shell-session-id :shell-buffer buffer))
-           (cwd (buffer-local-value 'default-directory buffer)))
-       (list (cons :id id)
-             (cons :buffer buffer)
-             (cons :agent (map-elt (agent-shell-get-config buffer) :identifier))
-             (cons :cwd cwd)
-             (cons :status (if id
-                               (agent-shell-status :shell-buffer buffer)
-                             'starting))
-             (cons :title (agent-session-manager--shell-title buffer)))))
+           (cwd (buffer-local-value 'default-directory buffer))
+           (model (agent-session-manager--shell-model buffer)))
+       (append
+        (list (cons :id id)
+              (cons :buffer buffer)
+              (cons :agent (map-elt (agent-shell-get-config buffer) :identifier))
+              (cons :cwd cwd)
+              (cons :status (if id
+                                (agent-shell-status :shell-buffer buffer)
+                              'starting))
+              (cons :title (agent-session-manager--shell-title buffer)))
+        (when model (list (cons :model model))))))
    (agent-shell-buffers)))
 
 (defun agent-session-manager--closed-sessions ()
@@ -367,10 +437,10 @@ public accessor for the title.  It breaks loudly if upstream changes."
 (defun agent-session-manager--merge (open closed)
   "Merge OPEN and CLOSED sessions on their id.
 
-An open session keeps its buffer, status and title, and takes the dates
-and the file path from the stored side when they are there.  A live
-session is on disk too from the moment the agent opens it, so its dates
-show while you work, not only once it is closed."
+An open session keeps its buffer, status, title and live model, and takes
+the dates, file path and stored model from the stored side when they are
+there.  A live session is on disk too from the moment the agent opens it,
+so its dates show while you work, not only once it is closed."
   (let ((stored (make-hash-table :test #'equal))
         (open-ids nil))
     (dolist (session closed)
@@ -387,7 +457,8 @@ show while you work, not only once it is closed."
             (append session
                     (list (cons :file (alist-get :file disk))
                           (cons :created (alist-get :created disk))
-                          (cons :updated (alist-get :updated disk))))
+                          (cons :updated (alist-get :updated disk))
+                          (cons :model (alist-get :model disk))))
           session))
       open)
      (seq-remove (lambda (session)
@@ -410,10 +481,16 @@ show while you work, not only once it is closed."
     (funcall derive session)))
 
 (defun agent-session-manager--sessions ()
-  "Return every session, decorated and grouped, ready to print."
+  "Return the sessions this buffer shows, decorated and grouped.
+
+Which half you get depends on `agent-session-manager--view': archived
+sessions stay out of the recent list and are the only thing the archived
+view shows."
   (let* ((sessions (agent-session-manager--merge
                     (agent-session-manager--open-sessions)
                     (agent-session-manager--closed-sessions)))
+         (archived (agent-session-manager--read-archive))
+         (wanted (eq agent-session-manager--view 'archived))
          (counters (make-hash-table :test #'equal)))
     (mapcar
      (lambda (session)
@@ -426,6 +503,9 @@ show while you work, not only once it is closed."
               (name (or (agent-session-manager--saved-name id)
                         (alist-get :title session)
                         (agent-session-manager--default-name session)
+                        (when (gethash (alist-get :buffer session)
+                                       agent-session-manager--ephemeral)
+                          "Temporary session")
                         (let ((n (1+ (gethash group counters 0))))
                           (puthash group n counters)
                           (format "New Session %d" n)))))
@@ -434,7 +514,9 @@ show while you work, not only once it is closed."
                        (cons :name name)
                        (cons :status (agent-session-manager--status session)))
                  session)))
-     sessions)))
+     (seq-filter (lambda (session)
+                   (eq (and (member (alist-get :id session) archived) t) wanted))
+                 sessions))))
 
 
 ;;;; Printing
@@ -468,6 +550,7 @@ show while you work, not only once it is closed."
          (propertize name 'face 'agent-session-manager-missing-name)
        name)
      (format "%s" (or (alist-get :agent session) "-"))
+     (format "%s" (or (alist-get :model session) "-"))
      (agent-session-manager--format-time (alist-get :created session))
      (agent-session-manager--format-time (alist-get :updated session)))))
 
@@ -547,11 +630,38 @@ heading but the first gets a blank line above it."
                         (if (functionp entry) (funcall entry) entry))
                       entries))))
 
+(defun agent-session-manager--apply-marks ()
+  "Flag every marked row, the way dired paints its own."
+  ;; The list is read-only, and we write into it outside the print machinery
+  ;; that lifts that for itself.
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((id (tabulated-list-get-id)))
+          (when (and id
+                     (not (agent-session-manager--group-p id))
+                     (member (alist-get :id id) agent-session-manager--marked))
+            (tabulated-list-put-tag "D")
+            (add-face-text-property (line-beginning-position)
+                                    (line-end-position)
+                                    'agent-session-manager-flagged)))
+        (forward-line 1)))))
+
+(defun agent-session-manager--redraw ()
+  "Re-print the rows already computed, then paint the marks.
+Cheaper than a refresh, which goes back to disk."
+  (tabulated-list-print t t)
+  (agent-session-manager--apply-marks))
+
 (defun agent-session-manager-refresh ()
   "Rebuild the list from agent-shell and from disk."
   (interactive)
+  (setq-local mode-name (if (eq agent-session-manager--view 'archived)
+                            "Agent Sessions (archive)"
+                          "Agent Sessions"))
   (setq tabulated-list-entries (agent-session-manager--entries))
-  (tabulated-list-print t t))
+  (agent-session-manager--redraw))
 
 (defun agent-session-manager-toggle-group ()
   "Fold or unfold the project heading on this line."
@@ -624,13 +734,57 @@ otherwise put up a picker, so we hand it the configuration ourselves."
         (or (alist-get :root id) (alist-get :cwd id) default-directory)
       default-directory)))
 
-(defun agent-session-manager--new (file ask)
+(defun agent-session-manager--register-ephemeral (shell)
+  "Make SHELL throwaway: killing its buffer deletes the session too."
+  (when (buffer-live-p shell)
+    (puthash shell t agent-session-manager--ephemeral)
+    (with-current-buffer shell
+      (add-hook 'kill-buffer-hook
+                #'agent-session-manager--delete-ephemeral nil t))))
+
+(defun agent-session-manager--delete-ephemeral ()
+  "Delete the session of the throwaway shell being killed.
+
+Runs from `kill-buffer-hook', so the shell is still alive and can still
+say which session it holds.  An Emacs that dies without killing the buffer
+never reaches this, and the session stays behind for `d' and `x'."
+  (when (gethash (current-buffer) agent-session-manager--ephemeral)
+    (remhash (current-buffer) agent-session-manager--ephemeral)
+    (when-let* ((id (agent-shell-session-id))
+                (agent (map-elt (agent-shell-get-config (current-buffer))
+                                :identifier))
+                (backend (agent-session-manager--backend agent))
+                (session (seq-find (lambda (candidate)
+                                     (equal (alist-get :id candidate) id))
+                                   (funcall (plist-get backend :sessions)))))
+      (funcall (plist-get backend :delete) session)
+      (agent-session-manager--save-name id nil))))
+
+(defun agent-session-manager--new-shell (thunk ephemeral)
+  "Call THUNK to start a shell and return it, marking it EPHEMERAL.
+
+`agent-shell-session-strategy' is pinned to `new' for the call: left at
+its default the agent offers the sessions it already has for that
+directory, which is a question you have already answered by pressing a
+key that says new."
+  (let ((before (agent-shell-buffers))
+        (agent-shell-session-strategy 'new))
+    (funcall thunk)
+    (let ((shell (seq-find (lambda (buffer) (not (memq buffer before)))
+                           (agent-shell-buffers))))
+      (when (and shell ephemeral)
+        (agent-session-manager--register-ephemeral shell))
+      shell)))
+
+(defun agent-session-manager--new (file ask ephemeral)
   "Start a session on FILE, asking which agent to use when ASK is non-nil.
 
 The shell opens at FILE's project root when projectile knows one, so the
 session lands in that project; a file outside any project opens in its own
 directory and lands under `agent-session-manager-free-group-name'.
 Either way FILE itself is handed to the agent as the opening context.
+
+With EPHEMERAL the session is deleted when its buffer is killed.
 
 Left alone, agent-shell picks the agent named by
 `agent-shell-preferred-agent-config' and only puts up its picker when that
@@ -641,33 +795,35 @@ appears."
                         file
                       (file-name-directory file)))
          (root (agent-session-manager--project-root directory))
-         (manager (current-buffer))
-         (before (agent-shell-buffers)))
+         (manager (current-buffer)))
     (unless (file-exists-p file)
       (user-error "No such file: %s" file))
     (let ((default-directory (file-name-as-directory (or root directory)))
-          ;; `agent-shell' with a prefix argument is DWIM: before starting
-          ;; the shell it also collects context from the current buffer.
-          ;; Here that buffer is the session list, so its line at point
-          ;; would be inserted next to the @FILE we add below.  We want no
-          ;; context from the list; FILE is the only context.
-          (agent-shell-context-sources nil))
-      (if ask
-          ;; The only lever agent-shell gives us over its picker.  It breaks
-          ;; loudly if upstream renames it.
-          (cl-letf (((symbol-function 'agent-shell--auto-preferred-config)
-                     (lambda (&rest _) nil)))
-            (agent-shell '(4)))
-        (agent-shell '(4))))
-    (when-let* ((shell (seq-find (lambda (buffer) (not (memq buffer before)))
-                                 (agent-shell-buffers))))
-      ;; The only way to build the reference the agent expects.  It breaks
-      ;; loudly if upstream changes it.
-      (agent-shell-insert :text (agent-shell--get-files-context :files (list file))
-                          :shell-buffer shell))
+          ;; The @FILE reference is the only context we want.
+          (context (agent-shell--get-files-context :files (list file))))
+      ;; `agent-shell' starts a new shell through its DWIM path, which
+      ;; carries context from the current buffer: here that is the session
+      ;; list, so its line at point would end up in the prompt.  Suppressing
+      ;; `agent-shell-context-sources' is not enough: the viewport re-reads
+      ;; context while it displays a deferred shell, outside that binding.
+      ;; Hand `agent-shell' the @FILE reference instead, so that is all it
+      ;; inserts, whatever the agent-shell version does later.
+      (cl-letf (((symbol-function 'agent-shell--context)
+                 (lambda (&rest _) context)))
+        (agent-session-manager--new-shell
+         (lambda ()
+           (if ask
+               ;; The only lever agent-shell gives us over its picker.  It
+               ;; breaks loudly if upstream renames it.
+               (cl-letf (((symbol-function 'agent-shell--auto-preferred-config)
+                          (lambda (&rest _) nil)))
+                 (agent-shell '(4)))
+             (agent-shell '(4))))
+         ephemeral)))
     (when (buffer-live-p manager)
       (with-current-buffer manager
-        (agent-session-manager-refresh)))))
+        ;; A session born here belongs to the recent list, so show it.
+        (agent-session-manager--set-view 'recent)))))
 
 (defun agent-session-manager-new (file)
   "Start a session on FILE with your preferred agent."
@@ -676,7 +832,7 @@ appears."
           "New session on file: "
           (agent-session-manager--default-directory-at-point)
           nil t)))
-  (agent-session-manager--new file nil))
+  (agent-session-manager--new file nil nil))
 
 (defun agent-session-manager-new-with-agent (file)
   "Start a session on FILE, picking the agent yourself."
@@ -685,7 +841,32 @@ appears."
           "New session on file (pick agent): "
           (agent-session-manager--default-directory-at-point)
           nil t)))
-  (agent-session-manager--new file t))
+  (agent-session-manager--new file t nil))
+
+(defun agent-session-manager-new-temp-on-file (file)
+  "Start a throwaway session on FILE.
+
+Same as `agent-session-manager-new', except that closing the shell deletes
+the session: no transcript, no row left behind."
+  (interactive
+   (list (read-file-name
+          "Throwaway session on file: "
+          (agent-session-manager--default-directory-at-point)
+          nil t)))
+  (agent-session-manager--new file nil t))
+
+(defun agent-session-manager-new-temp ()
+  "Start a throwaway session in a scratch directory.
+
+The directory is agent-shell's own temporary one, which it trashes when
+the buffer dies; we delete the session that goes with it, so nothing is
+left behind."
+  (interactive)
+  (let ((manager (current-buffer)))
+    (agent-session-manager--new-shell #'agent-shell-new-temp-shell t)
+    (when (buffer-live-p manager)
+      (with-current-buffer manager
+        (agent-session-manager--set-view 'recent)))))
 
 (defun agent-session-manager-rename (name)
   "Give the session on this line the NAME you type."
@@ -740,55 +921,142 @@ appears."
 (defun agent-session-manager-mark-delete ()
   "Mark the session on this line for deletion."
   (interactive)
-  (agent-session-manager--session-at-point)
-  (tabulated-list-put-tag "D" t))
+  (let ((session (agent-session-manager--session-at-point)))
+    (unless (alist-get :id session)
+      (user-error "Session has no id yet, so it cannot be marked"))
+    (cl-pushnew (alist-get :id session) agent-session-manager--marked :test #'equal)
+    (agent-session-manager--redraw)
+    (forward-line 1)))
 
 (defun agent-session-manager-unmark ()
   "Remove the mark from this line."
   (interactive)
-  (tabulated-list-put-tag " " t))
+  (let ((session (agent-session-manager--session-at-point)))
+    (setq agent-session-manager--marked
+          (delete (alist-get :id session) agent-session-manager--marked))
+    (agent-session-manager--redraw)
+    (forward-line 1)))
 
-(defun agent-session-manager--marked ()
+(defun agent-session-manager--marked-sessions ()
   "Return the sessions currently marked for deletion."
-  (let ((marked nil))
-    (save-excursion
-      (goto-char (point-min))
-      (while (not (eobp))
-        (when (eq (char-after) ?D)
-          (let ((id (tabulated-list-get-id)))
-            (when (and id (not (agent-session-manager--group-p id)))
-              (push id marked))))
-        (forward-line 1)))
-    (nreverse marked)))
+  (let (sessions)
+    (dolist (entry tabulated-list-entries)
+      (let ((id (car entry)))
+        (when (and (not (agent-session-manager--group-p id))
+                   (member (alist-get :id id) agent-session-manager--marked))
+          (push id sessions))))
+    (nreverse sessions)))
+
+(defun agent-session-manager--delete-sessions (sessions)
+  "Delete SESSIONS from disk, after one confirmation listing them."
+  (unless sessions
+    (user-error "Nothing to delete"))
+  (when (seq-find (lambda (session) (null (alist-get :id session))) sessions)
+    (user-error "A session has no id yet, so it cannot be deleted"))
+  (unless (yes-or-no-p
+           (format "Delete %d session(s)? %s "
+                   (length sessions)
+                   (mapconcat (lambda (session) (alist-get :name session))
+                              sessions ", ")))
+    (user-error "Nothing deleted"))
+  (dolist (session sessions)
+    (let ((buffer (alist-get :buffer session))
+          (backend (agent-session-manager--backend
+                    (alist-get :agent session))))
+      (unless backend
+        (error "No backend for agent %s" (alist-get :agent session)))
+      (when (buffer-live-p buffer)
+        ;; Forget it first: killing an ephemeral shell would otherwise try to
+        ;; delete the same session a second time.
+        (remhash buffer agent-session-manager--ephemeral)
+        (kill-buffer buffer))
+      (funcall (plist-get backend :delete) session)
+      (agent-session-manager--save-name (alist-get :id session) nil)
+      (agent-session-manager--archive-id (alist-get :id session) nil)
+      (setq agent-session-manager--marked
+            (delete (alist-get :id session) agent-session-manager--marked))))
+  (message "Deleted %d session(s)" (length sessions))
+  (agent-session-manager-refresh))
 
 (defun agent-session-manager-execute ()
-  "Delete every marked session, after one confirmation."
+  "Delete every marked session."
   (interactive)
-  (let ((marked (agent-session-manager--marked)))
-    (unless marked
-      (user-error "Nothing marked"))
-    (when (seq-find (lambda (s) (null (alist-get :id s))) marked)
-      (user-error "A marked session has no id yet; unmark it with u"))
-    (unless (yes-or-no-p
-             (format "Delete %d session(s)? %s "
-                     (length marked)
-                     (mapconcat (lambda (s) (alist-get :name s)) marked ", ")))
-      (user-error "Nothing deleted"))
-    (dolist (session marked)
-      (let ((buffer (alist-get :buffer session))
-            (backend (agent-session-manager--backend
-                      (alist-get :agent session))))
-        (unless backend
-          (error "No backend for agent %s" (alist-get :agent session)))
-        (when (buffer-live-p buffer)
-          (kill-buffer buffer))
-        (funcall (plist-get backend :delete) session)
-        (agent-session-manager--save-name (alist-get :id session) nil)))
-    (message "Deleted %d session(s)" (length marked))
+  (agent-session-manager--delete-sessions
+   (or (agent-session-manager--marked-sessions)
+       (user-error "Nothing marked"))))
+
+(defun agent-session-manager-delete ()
+  "Delete the session on this line, without marking it first."
+  (interactive)
+  (agent-session-manager--delete-sessions
+   (list (agent-session-manager--session-at-point))))
+
+
+;;;; The archive
+
+(defun agent-session-manager-archive ()
+  "Archive the session on this line, or bring it back from the archive."
+  (interactive)
+  (let* ((session (agent-session-manager--session-at-point))
+         (id (alist-get :id session))
+         (in-archive (eq agent-session-manager--view 'archived)))
+    (unless id
+      (user-error "Session has no id yet, so it cannot be archived"))
+    (when (and (not in-archive) (buffer-live-p (alist-get :buffer session)))
+      (user-error "Session is open; close it with k before archiving"))
+    (agent-session-manager--archive-id id (not in-archive))
+    (message (if in-archive "Brought %s back" "Archived %s")
+             (alist-get :name session))
     (agent-session-manager-refresh)))
+
+(defun agent-session-manager--set-view (view)
+  "Show VIEW in this buffer, which drops any marks."
+  (unless (eq view agent-session-manager--view)
+    (when agent-session-manager--marked
+      (message "Marks cleared"))
+    (setq agent-session-manager--marked nil)
+    (setq agent-session-manager--view view))
+  (agent-session-manager-refresh))
+
+(defun agent-session-manager-show-archive ()
+  "Show the archived sessions."
+  (interactive)
+  (agent-session-manager--set-view 'archived))
+
+(defun agent-session-manager-show-recent ()
+  "Show the sessions that are not archived."
+  (interactive)
+  (agent-session-manager--set-view 'recent))
 
 
 ;;;; Mode
+
+(transient-define-prefix agent-session-manager-menu ()
+  "Every command the session list understands."
+  [["Open"
+    ("RET" "open or resume" agent-session-manager-visit)
+    ("M-RET" "resume, pick agent" agent-session-manager-visit-with-agent)
+    ("k" "close buffer, keep session" agent-session-manager-kill-buffer)]
+   ["New"
+    ("n" "on a file" agent-session-manager-new)
+    ("M-n" "on a file, pick agent" agent-session-manager-new-with-agent)
+    ("t" "throwaway" agent-session-manager-new-temp)
+    ("M-t" "throwaway on a file" agent-session-manager-new-temp-on-file)]]
+  [["Delete"
+    ("d" "mark" agent-session-manager-mark-delete)
+    ("u" "unmark" agent-session-manager-unmark)
+    ("x" "delete marked" agent-session-manager-execute)
+    ("D" "delete this one" agent-session-manager-delete)]
+   ["Archive"
+    ("a" "archive or bring back" agent-session-manager-archive)
+    ("A" "show archive" agent-session-manager-show-archive)
+    ("R" "show recent" agent-session-manager-show-recent)]
+   ["Other"
+    ("r" "rename" agent-session-manager-rename)
+    ("w" "copy session id" agent-session-manager-copy-id)
+    ("TAB" "fold project" agent-session-manager-toggle-group)
+    ("g" "refresh" agent-session-manager-refresh)
+    ("q" "quit" quit-window)]])
 
 (defvar-keymap agent-session-manager-mode-map
   :doc "Keymap for `agent-session-manager-mode'."
@@ -797,13 +1065,21 @@ appears."
   "TAB" #'agent-session-manager-toggle-group
   "n" #'agent-session-manager-new
   "M-n" #'agent-session-manager-new-with-agent
+  "t" #'agent-session-manager-new-temp
+  "M-t" #'agent-session-manager-new-temp-on-file
   "r" #'agent-session-manager-rename
   "d" #'agent-session-manager-mark-delete
   "u" #'agent-session-manager-unmark
   "x" #'agent-session-manager-execute
+  "D" #'agent-session-manager-delete
+  "a" #'agent-session-manager-archive
+  "A" #'agent-session-manager-show-archive
+  "R" #'agent-session-manager-show-recent
   "k" #'agent-session-manager-kill-buffer
   "w" #'agent-session-manager-copy-id
   "g" #'agent-session-manager-refresh
+  "h" #'agent-session-manager-menu
+  "?" #'agent-session-manager-menu
   "q" #'quit-window)
 
 (define-derived-mode agent-session-manager-mode tabulated-list-mode
@@ -815,6 +1091,7 @@ appears."
         [("Status" 10 nil)
          ("Name" 50 nil)
          ("Agent" 10 nil)
+         ("Model" 22 nil)
          ("Created" 17 nil)
          ("Updated" 16 nil)])
   (setq tabulated-list-padding 2)
